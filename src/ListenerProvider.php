@@ -62,6 +62,14 @@ final class ListenerProvider implements ListenerProviderInterface
     private array $idMap = [];
 
     /**
+     * Reverse index: event class → list of listener IDs.
+     * Keeps removal O(m) where m = listeners for that event class rather than O(n) total.
+     *
+     * @var array<string, list<int>>
+     */
+    private array $eventIds = [];
+
+    /**
      * Total registered listeners via property hook.
      */
     public int $count {
@@ -95,10 +103,12 @@ final class ListenerProvider implements ListenerProviderInterface
             priority:        $priority,
             once:            $once,
             conditionMethod: $conditionMethod,
+            id:              $id,
         );
 
         $this->listeners[$eventClass][] = $descriptor;
-        $this->idMap[$id] = [$eventClass, count($this->listeners[$eventClass]) - 1];
+        $this->idMap[$id]               = [$eventClass, count($this->listeners[$eventClass]) - 1];
+        $this->eventIds[$eventClass][]  = $id;
 
         return $id;
     }
@@ -250,9 +260,31 @@ final class ListenerProvider implements ListenerProviderInterface
         if (isset($this->listeners[$eventClass][$index])) {
             unset($this->listeners[$eventClass][$index]);
             $this->listeners[$eventClass] = array_values($this->listeners[$eventClass]);
+
+            // Fix stale idMap indices: only iterate IDs for this event class (O(m) not O(n)).
+            foreach ($this->eventIds[$eventClass] ?? [] as $id) {
+                if (!isset($this->idMap[$id])) {
+                    continue; // Already removed
+                }
+                [, $idx] = $this->idMap[$id];
+                if ($idx > $index) {
+                    $this->idMap[$id] = [$eventClass, $idx - 1];
+                }
+            }
         }
 
-        if ($this->listeners[$eventClass] === []) {
+        // Purge the removed ID from the reverse index (single search, no full-array filter).
+        if (isset($this->eventIds[$eventClass])) {
+            $pos = array_search($listenerId, $this->eventIds[$eventClass], true);
+            if ($pos !== false) {
+                array_splice($this->eventIds[$eventClass], (int) $pos, 1);
+            }
+            if ($this->eventIds[$eventClass] === []) {
+                unset($this->eventIds[$eventClass]);
+            }
+        }
+
+        if (empty($this->listeners[$eventClass])) {
             unset($this->listeners[$eventClass]);
         }
     }
@@ -264,12 +296,12 @@ final class ListenerProvider implements ListenerProviderInterface
     {
         unset($this->listeners[$eventClass]);
 
-        // Clean idMap entries for this event
-        foreach ($this->idMap as $id => [$event, $index]) {
-            if ($event === $eventClass) {
-                unset($this->idMap[$id]);
-            }
+        // Clean idMap entries for this event using the reverse index (O(m) not O(n))
+        foreach ($this->eventIds[$eventClass] ?? [] as $id) {
+            unset($this->idMap[$id]);
         }
+
+        unset($this->eventIds[$eventClass]);
     }
 
     /**
@@ -277,11 +309,12 @@ final class ListenerProvider implements ListenerProviderInterface
      */
     public function clear(): void
     {
-        $this->listeners        = [];
-        $this->wildcards         = [];
+        $this->listeners          = [];
+        $this->wildcards          = [];
         $this->beforeInterceptors = [];
         $this->afterInterceptors  = [];
-        $this->idMap             = [];
+        $this->idMap              = [];
+        $this->eventIds           = [];
     }
 
     // ── PSR-14 ────────────────────────────────────────────────

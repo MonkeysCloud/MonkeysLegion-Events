@@ -39,7 +39,11 @@ class Event implements StoppableEventInterface
      * Auto-derived event name from class basename.
      */
     public string $name {
-        get => (new \ReflectionClass($this))->getShortName();
+        get {
+            $class = static::class;
+            $pos   = strrpos($class, '\\');
+            return $pos !== false ? substr($class, $pos + 1) : $class;
+        }
     }
 
     /**
