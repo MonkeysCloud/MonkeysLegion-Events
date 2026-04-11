@@ -46,6 +46,7 @@ final class ListenerDescriptor
      * @param int                 $circuitThreshold  Failures before circuit trips.
      * @param int                 $circuitResetTime  Seconds before circuit attempts reset.
      * @param \DateTimeImmutable  $registeredAt      When the listener was registered.
+     * @param int                 $id                Unique ID assigned by ListenerProvider (-1 for unmanaged).
      */
     public function __construct(
         public private(set) readonly mixed $listener,
@@ -56,6 +57,7 @@ final class ListenerDescriptor
         public private(set) readonly int $circuitThreshold = 5,
         public private(set) readonly int $circuitResetTime = 60,
         public private(set) readonly \DateTimeImmutable $registeredAt = new \DateTimeImmutable(),
+        public private(set) readonly int $id = -1,
     ) {}
 
     /**

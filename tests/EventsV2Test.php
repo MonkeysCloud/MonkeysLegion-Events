@@ -992,4 +992,92 @@ final class EventsV2Test extends TestCase
 
         $this->assertSame($provider, $dispatcher->getProvider());
     }
+
+    // ── Once auto-removal ─────────────────────────────────────
+
+    public function test_once_listener_auto_removed_after_first_dispatch(): void
+    {
+        $provider   = new ListenerProvider();
+        $dispatcher = new EventDispatcher($provider);
+        $callCount  = 0;
+
+        $provider->once(GenericEvent::class, function () use (&$callCount) {
+            $callCount++;
+        });
+
+        $dispatcher->dispatch(new GenericEvent());
+        $dispatcher->dispatch(new GenericEvent()); // Listener must already be gone
+
+        $this->assertSame(1, $callCount);
+        $this->assertSame(0, $provider->count); // Auto-removed from registry
+    }
+
+    // ── idMap integrity after multiple removals ───────────────
+
+    public function test_remove_updates_idmap_so_later_removals_are_correct(): void
+    {
+        $provider = new ListenerProvider();
+        $called   = [];
+
+        $id1 = $provider->add(GenericEvent::class, function () use (&$called) { $called[] = 1; });
+        $id2 = $provider->add(GenericEvent::class, function () use (&$called) { $called[] = 2; });
+        $id3 = $provider->add(GenericEvent::class, function () use (&$called) { $called[] = 3; });
+
+        // Remove the middle listener — this reindexes the array for the event class.
+        // Listener 3 now sits at index 1 instead of 2; idMap must reflect that.
+        $provider->remove($id2);
+
+        // Removing listener 3 must still work with the updated index.
+        $provider->remove($id3);
+
+        $event = new GenericEvent();
+        foreach ($provider->getListenersForEvent($event) as $descriptor) {
+            ($descriptor->listener)($event);
+        }
+
+        $this->assertSame([1], $called); // Only listener 1 remains
+        $this->assertSame(1, $provider->count);
+    }
+
+    // ── safeMode captures after-interceptor errors ────────────
+
+    public function test_safe_mode_captures_after_interceptor_errors(): void
+    {
+        $provider = new ListenerProvider();
+
+        $provider->addAfter(GenericEvent::class, function () {
+            throw new \RuntimeException('after-boom');
+        });
+
+        $dispatcher = new EventDispatcher($provider, safeMode: true);
+        $result     = $dispatcher->dispatchWithResult(new GenericEvent());
+
+        $this->assertFalse($result->isClean());
+        $this->assertNotEmpty(
+            array_filter($result->errors, fn(string $e) => str_contains($e, 'after-boom')),
+        );
+    }
+
+    // ── safeMode captures global-interceptor after errors ─────
+
+    public function test_safe_mode_captures_global_interceptor_after_errors(): void
+    {
+        $provider    = new ListenerProvider();
+        $interceptor = new class implements \MonkeysLegion\Events\Interceptor\InterceptorInterface {
+            public function before(object $event): void {}
+            public function after(object $event, \MonkeysLegion\Events\DispatchResult $result): void
+            {
+                throw new \RuntimeException('global-after-boom');
+            }
+        };
+
+        $dispatcher = new EventDispatcher($provider, safeMode: true);
+        $dispatcher->addInterceptor($interceptor);
+        $result = $dispatcher->dispatchWithResult(new GenericEvent());
+
+        $this->assertFalse($result->isClean());
+        $this->assertNotEmpty(
+            array_filter($result->errors, fn(string $e) => str_contains($e, 'global-after-boom')),
+        );
+    }
 }

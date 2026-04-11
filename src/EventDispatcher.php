@@ -187,8 +187,10 @@ final class EventDispatcher implements EventDispatcherInterface
             }
         }
 
-        // Remove one-shot listeners
-        // (handled via idMap in a production system; here we mark them)
+        // Remove one-shot listeners that ran successfully
+        foreach ($descriptorsToRemove as $descriptor) {
+            $this->provider->remove($descriptor->id);
+        }
 
         // ── Phase 3: Provider after-interceptors ─────────────
         $durationMs = (hrtime(true) - $startTime) / 1_000_000;
@@ -201,6 +203,8 @@ final class EventDispatcher implements EventDispatcherInterface
             errors:           $errors,
         );
 
+        $afterErrors = [];
+
         foreach ($this->provider->getAfterInterceptors($event) as $descriptor) {
             try {
                 ($descriptor->listener)($event, $result);
@@ -208,6 +212,7 @@ final class EventDispatcher implements EventDispatcherInterface
                 if (!$this->safeMode) {
                     throw $e;
                 }
+                $afterErrors[] = 'provider.after: ' . $e->getMessage();
             }
         }
 
@@ -219,7 +224,19 @@ final class EventDispatcher implements EventDispatcherInterface
                 if (!$this->safeMode) {
                     throw $e;
                 }
+                $afterErrors[] = 'interceptor.after: ' . $e->getMessage();
             }
+        }
+
+        // Merge any after-phase errors into the final result
+        if ($afterErrors !== []) {
+            $result = new DispatchResult(
+                event:            $result->event,
+                listenersInvoked: $result->listenersInvoked,
+                durationMs:       $result->durationMs,
+                stopped:          $result->stopped,
+                errors:           array_merge($result->errors, $afterErrors),
+            );
         }
 
         return $result;

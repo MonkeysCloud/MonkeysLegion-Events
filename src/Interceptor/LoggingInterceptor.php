@@ -30,9 +30,7 @@ final class LoggingInterceptor implements InterceptorInterface
     {
         $this->logger->debug('Dispatching event: {event}', [
             'event'          => $event::class,
-            'correlation_id' => method_exists($event, 'isPropagationStopped')
-                ? ($event->correlationId ?? null)
-                : null,
+            'correlation_id' => isset($event->correlationId) ? $event->correlationId : null,
         ]);
     }
 
