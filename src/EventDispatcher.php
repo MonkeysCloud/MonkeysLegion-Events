@@ -193,21 +193,11 @@ final class EventDispatcher implements EventDispatcherInterface
         }
 
         // ── Phase 3: Provider after-interceptors ─────────────
-        $durationMs = (hrtime(true) - $startTime) / 1_000_000;
-
-        $result = new DispatchResult(
-            event:            $event,
-            listenersInvoked: $listenersInvoked,
-            durationMs:       $durationMs,
-            stopped:          $stopped,
-            errors:           $errors,
-        );
-
         $afterErrors = [];
 
         foreach ($this->provider->getAfterInterceptors($event) as $descriptor) {
             try {
-                ($descriptor->listener)($event, $result);
+                ($descriptor->listener)($event);
             } catch (\Throwable $e) {
                 if (!$this->safeMode) {
                     throw $e;
@@ -217,6 +207,19 @@ final class EventDispatcher implements EventDispatcherInterface
         }
 
         // ── Phase 4: Global interceptors — after ─────────────
+        // Build a preliminary result for global interceptors that accept it
+        $durationMs = (hrtime(true) - $startTime) / 1_000_000;
+
+        $result = new DispatchResult(
+            event:            $event,
+            listenersInvoked: $listenersInvoked,
+            durationMs:       $durationMs,
+            stopped:          $stopped,
+            errors:           [...$errors, ...$afterErrors],
+        );
+
+        $globalAfterErrors = [];
+
         foreach ($this->interceptors as $interceptor) {
             try {
                 $interceptor->after($event, $result);
@@ -224,18 +227,21 @@ final class EventDispatcher implements EventDispatcherInterface
                 if (!$this->safeMode) {
                     throw $e;
                 }
-                $afterErrors[] = 'interceptor.after: ' . $e->getMessage();
+                $globalAfterErrors[] = 'interceptor.after: ' . $e->getMessage();
             }
         }
 
-        // Merge any after-phase errors into the final result
-        if ($afterErrors !== []) {
+        // Recalculate full pipeline duration (including after-interceptors)
+        $finalDurationMs = (hrtime(true) - $startTime) / 1_000_000;
+
+        // Rebuild result with final timing and any global after errors
+        if ($globalAfterErrors !== [] || $finalDurationMs !== $durationMs) {
             $result = new DispatchResult(
                 event:            $result->event,
                 listenersInvoked: $result->listenersInvoked,
-                durationMs:       $result->durationMs,
+                durationMs:       $finalDurationMs,
                 stopped:          $result->stopped,
-                errors:           array_merge($result->errors, $afterErrors),
+                errors:           [...$result->errors, ...$globalAfterErrors],
             );
         }
 

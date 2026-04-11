@@ -16,7 +16,6 @@ namespace MonkeysLegion\Events;
 
 use MonkeysLegion\Events\Attribute\Listener;
 use MonkeysLegion\Events\Attribute\ListenWhen;
-use MonkeysLegion\Events\Attribute\Subscriber;
 use Psr\EventDispatcher\ListenerProviderInterface;
 
 /**
@@ -58,6 +57,9 @@ final class ListenerProvider implements ListenerProviderInterface
     /** @var int Auto-incrementing listener ID. */
     private int $nextId = 0;
 
+    /** @var int Auto-incrementing sequence for stable FIFO ordering. */
+    private int $nextSequence = 0;
+
     /** @var array<int, array{string, int}> ID → [event, index] for removal. */
     private array $idMap = [];
 
@@ -68,6 +70,14 @@ final class ListenerProvider implements ListenerProviderInterface
      * @var array<string, list<int>>
      */
     private array $eventIds = [];
+
+    /**
+     * Resolved listener cache per event class.
+     * Invalidated on any mutation.
+     *
+     * @var array<string, list<ListenerDescriptor>>
+     */
+    private array $resolvedCache = [];
 
     /**
      * Total registered listeners via property hook.
@@ -97,6 +107,7 @@ final class ListenerProvider implements ListenerProviderInterface
         ?string $conditionMethod = null,
     ): int {
         $id         = $this->nextId++;
+        $seq        = $this->nextSequence++;
         $descriptor = new ListenerDescriptor(
             listener:        $listener,
             eventClass:      $eventClass,
@@ -104,11 +115,13 @@ final class ListenerProvider implements ListenerProviderInterface
             once:            $once,
             conditionMethod: $conditionMethod,
             id:              $id,
+            sequence:        $seq,
         );
 
         $this->listeners[$eventClass][] = $descriptor;
         $this->idMap[$id]               = [$eventClass, count($this->listeners[$eventClass]) - 1];
         $this->eventIds[$eventClass][]  = $id;
+        $this->resolvedCache            = []; // Invalidate cache
 
         return $id;
     }
@@ -287,6 +300,8 @@ final class ListenerProvider implements ListenerProviderInterface
         if (empty($this->listeners[$eventClass])) {
             unset($this->listeners[$eventClass]);
         }
+
+        $this->resolvedCache = []; // Invalidate cache
     }
 
     /**
@@ -315,6 +330,7 @@ final class ListenerProvider implements ListenerProviderInterface
         $this->afterInterceptors  = [];
         $this->idMap              = [];
         $this->eventIds           = [];
+        $this->resolvedCache      = [];
     }
 
     // ── PSR-14 ────────────────────────────────────────────────
@@ -328,33 +344,39 @@ final class ListenerProvider implements ListenerProviderInterface
     public function getListenersForEvent(object $event): iterable
     {
         $type = $event::class;
-        $descriptors = [];
 
-        // Exact match + parent/interface match
-        foreach ($this->listeners as $eventClass => $list) {
-            if ($eventClass === $type || is_a($type, $eventClass, true)) {
-                foreach ($list as $descriptor) {
-                    $descriptors[] = $descriptor;
+        // Use cache if available (O(1) after first resolution)
+        if (!isset($this->resolvedCache[$type])) {
+            $descriptors = [];
+
+            // Exact match + parent/interface match
+            foreach ($this->listeners as $eventClass => $list) {
+                if ($eventClass === $type || is_a($type, $eventClass, true)) {
+                    foreach ($list as $descriptor) {
+                        $descriptors[] = $descriptor;
+                    }
                 }
             }
-        }
 
-        // Wildcard matches
-        foreach ($this->wildcards as $pattern => $list) {
-            if ($this->matchesPattern($pattern, $type)) {
-                foreach ($list as $descriptor) {
-                    $descriptors[] = $descriptor;
+            // Wildcard matches
+            foreach ($this->wildcards as $pattern => $list) {
+                if ($this->matchesPattern($pattern, $type)) {
+                    foreach ($list as $descriptor) {
+                        $descriptors[] = $descriptor;
+                    }
                 }
             }
+
+            // Stable sort: priority descending, then FIFO (sequence ascending) as tie-breaker
+            usort($descriptors, static fn(ListenerDescriptor $a, ListenerDescriptor $b): int =>
+                ($b->priority <=> $a->priority) ?: ($a->sequence <=> $b->sequence),
+            );
+
+            $this->resolvedCache[$type] = $descriptors;
         }
 
-        // Sort by priority descending (higher first), stable order
-        usort($descriptors, static fn(ListenerDescriptor $a, ListenerDescriptor $b): int =>
-            $b->priority <=> $a->priority,
-        );
-
-        // Yield callables, handling circuit breaker and conditions
-        foreach ($descriptors as $descriptor) {
+        // Yield descriptors, skipping circuit-broken ones
+        foreach ($this->resolvedCache[$type] as $descriptor) {
             // Circuit breaker check
             if ($descriptor->isCircuitOpen) {
                 if ($descriptor->shouldAttemptReset()) {

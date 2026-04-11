@@ -47,8 +47,10 @@ final class ListenerDescriptor
      * @param int                 $circuitResetTime  Seconds before circuit attempts reset.
      * @param \DateTimeImmutable  $registeredAt      When the listener was registered.
      * @param int                 $id                Unique ID assigned by ListenerProvider (-1 for unmanaged).
+     * @param int                 $sequence          Registration sequence for stable FIFO ordering.
      */
     public function __construct(
+        /** @var callable */
         public private(set) readonly mixed $listener,
         public private(set) readonly string $eventClass,
         public private(set) readonly int $priority = 0,
@@ -58,6 +60,7 @@ final class ListenerDescriptor
         public private(set) readonly int $circuitResetTime = 60,
         public private(set) readonly \DateTimeImmutable $registeredAt = new \DateTimeImmutable(),
         public private(set) readonly int $id = -1,
+        public private(set) readonly int $sequence = 0,
     ) {}
 
     /**

@@ -28,7 +28,7 @@ composer require monkeyscloud/monkeyslegion-events:^2.0
 | **Circuit Breaker** | **NOVEL** — Auto-disable failing listeners after N failures |
 | **Event Store/Replay** | **NOVEL** — Record & replay events for testing/debugging |
 | **Dispatch Metrics** | **NOVEL** — Per-event timing and count tracking |
-| **Correlation IDs** | **NOVEL** — UUID-based event tracing across request scope |
+| **Correlation IDs** | **NOVEL** — Hex-based event tracing across request scope |
 | **Safe Mode** | Catch listener exceptions instead of crashing |
 | **Batch Dispatch** | Dispatch multiple events in sequence |
 | **ShouldQueue Marker** | Flag listeners for async/queue processing |
@@ -273,7 +273,7 @@ final class ProcessPayment implements ShouldQueue
 
 ```php
 $event = new UserCreated('test@test.com');
-echo $event->correlationId;  // "a1b2c3d4..." (auto-generated UUID)
+echo $event->correlationId;  // "a1b2c3d4..." (auto-generated 32-char hex correlation ID)
 echo $event->name;            // "UserCreated" (auto-derived)
 echo $event->timestamp;       // DateTimeImmutable
 ```
