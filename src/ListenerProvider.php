@@ -1,118 +1,415 @@
 <?php
+
 declare(strict_types=1);
+
+/**
+ * MonkeysLegion Events v2
+ *
+ * @package   MonkeysLegion\Events
+ * @author    MonkeysCloud <jorge@monkeyscloud.com>
+ * @license   MIT
+ *
+ * @requires  PHP 8.4
+ */
 
 namespace MonkeysLegion\Events;
 
+use MonkeysLegion\Events\Attribute\Listener;
+use MonkeysLegion\Events\Attribute\ListenWhen;
+use MonkeysLegion\Events\Attribute\Subscriber;
 use Psr\EventDispatcher\ListenerProviderInterface;
 
 /**
- * ListenerProvider with priority and one-shot support.
+ * Enhanced listener provider with priority, once, wildcard, subscribers,
+ * attribute scanning, circuit breaker, and conditional listeners.
  *
- *  • `add()`      – register a listener with optional priority.
- *  • `once()`     – listener is invoked at most once, then removed.
- *  • `remove()`   – drop a previously registered listener.
- *  • `clear()`    – wipe everything (useful for tests).
- *
- *  Listeners are returned **stable-sorted**:
- *      higher priority → first
- *      equal priority  → FIFO (registration order)
+ * Uses PHP 8.4: match expressions, property hooks.
  */
 final class ListenerProvider implements ListenerProviderInterface
 {
-    /** @var array<string, array<int, array<int, callable>>>  event ⇒ prio ⇒ queue */
-    private array $map = [];
+    /**
+     * Registered listener descriptors keyed by event class.
+     *
+     * @var array<string, list<ListenerDescriptor>>
+     */
+    private array $listeners = [];
 
-    /** @var array<int, array{string,int}>  listenerId ⇒ [event, prio] */
-    private array $index = [];
+    /**
+     * Wildcard listeners keyed by pattern.
+     *
+     * @var array<string, list<ListenerDescriptor>>
+     */
+    private array $wildcards = [];
 
-    /* ------------------------------------------------------------------ */
-    /*  Register                                                           */
-    /* ------------------------------------------------------------------ */
+    /**
+     * Interceptors (before phase) keyed by event class.
+     *
+     * @var array<string, list<ListenerDescriptor>>
+     */
+    private array $beforeInterceptors = [];
 
-    public function add(string $eventClass, callable $listener, int $priority = 0): int
-    {
-        $id = spl_object_id((object) $listener);        // unique per closure
-        $this->map[$eventClass][$priority][] = $listener;
-        $this->index[$id] = [$eventClass, $priority];
+    /**
+     * Interceptors (after phase) keyed by event class.
+     *
+     * @var array<string, list<ListenerDescriptor>>
+     */
+    private array $afterInterceptors = [];
+
+    /** @var int Auto-incrementing listener ID. */
+    private int $nextId = 0;
+
+    /** @var array<int, array{string, int}> ID → [event, index] for removal. */
+    private array $idMap = [];
+
+    /**
+     * Total registered listeners via property hook.
+     */
+    public int $count {
+        get {
+            $total = 0;
+            foreach ($this->listeners as $descriptors) {
+                $total += count($descriptors);
+            }
+            return $total;
+        }
+    }
+
+    // ── Register ──────────────────────────────────────────────
+
+    /**
+     * Register a listener for an event class.
+     *
+     * @return int Unique listener ID for removal.
+     */
+    public function add(
+        string $eventClass,
+        callable $listener,
+        int $priority = 0,
+        bool $once = false,
+        ?string $conditionMethod = null,
+    ): int {
+        $id         = $this->nextId++;
+        $descriptor = new ListenerDescriptor(
+            listener:        $listener,
+            eventClass:      $eventClass,
+            priority:        $priority,
+            once:            $once,
+            conditionMethod: $conditionMethod,
+        );
+
+        $this->listeners[$eventClass][] = $descriptor;
+        $this->idMap[$id] = [$eventClass, count($this->listeners[$eventClass]) - 1];
+
         return $id;
     }
 
+    /**
+     * Register a one-shot listener — removed after first invocation.
+     */
     public function once(string $eventClass, callable $listener, int $priority = 0): int
     {
-        // wrapper that removes itself after first run
-        $provider = $this;
-        $wrapper  = function (object $e) use (&$wrapper, $provider, $listener, &$id) {
-            $provider->remove($id);
-            $listener($e);
-        };
-        $id = $this->add($eventClass, $wrapper, $priority);
-        return $id;
+        return $this->add($eventClass, $listener, $priority, once: true);
     }
 
-    /* ------------------------------------------------------------------ */
-    /*  Remove / clear                                                     */
-    /* ------------------------------------------------------------------ */
-
-    public function remove(int $listenerId): void
+    /**
+     * Register a wildcard listener matching event class patterns.
+     *
+     * Pattern example: 'App\\Event\\User*' matches UserCreated, UserDeleted, etc.
+     */
+    public function addWildcard(string $pattern, callable $listener, int $priority = 0): void
     {
-        if (!isset($this->index[$listenerId])) {
-            return;
-        }
-        [$event, $prio] = $this->index[$listenerId];
-        unset($this->index[$listenerId]);
+        $this->wildcards[$pattern][] = new ListenerDescriptor(
+            listener:   $listener,
+            eventClass: $pattern,
+            priority:   $priority,
+        );
+    }
 
-        foreach ($this->map[$event][$prio] as $k => $cb) {
-            if (spl_object_id((object) $cb) === $listenerId) {
-                unset($this->map[$event][$prio][$k]);
-                break;
+    /**
+     * Register a before-event interceptor.
+     */
+    public function addBefore(string $eventClass, callable $listener, int $priority = 0): void
+    {
+        $this->beforeInterceptors[$eventClass][] = new ListenerDescriptor(
+            listener:   $listener,
+            eventClass: $eventClass,
+            priority:   $priority,
+        );
+    }
+
+    /**
+     * Register an after-event interceptor.
+     */
+    public function addAfter(string $eventClass, callable $listener, int $priority = 0): void
+    {
+        $this->afterInterceptors[$eventClass][] = new ListenerDescriptor(
+            listener:   $listener,
+            eventClass: $eventClass,
+            priority:   $priority,
+        );
+    }
+
+    /**
+     * Register an event subscriber (class with multiple handler methods).
+     */
+    public function addSubscriber(EventSubscriberInterface $subscriber): void
+    {
+        foreach ($subscriber::getSubscribedEvents() as $eventClass => $params) {
+            if (is_string($params)) {
+                // Simple: 'methodName'
+                $this->add($eventClass, [$subscriber, $params]);
+            } elseif (is_array($params)) {
+                if (is_string($params[0] ?? null)) {
+                    // ['methodName', priority]
+                    $this->add($eventClass, [$subscriber, $params[0]], (int) ($params[1] ?? 0));
+                } else {
+                    // Multiple: [['method1', 10], ['method2', 5]]
+                    foreach ($params as $entry) {
+                        $method   = $entry[0];
+                        $priority = (int) ($entry[1] ?? 0);
+                        $this->add($eventClass, [$subscriber, $method], $priority);
+                    }
+                }
             }
         }
-        // tidy empty arrays
-        if ($this->map[$event][$prio] === []) {
-            unset($this->map[$event][$prio]);
+    }
+
+    /**
+     * Register listeners from a class using #[Listener] attributes.
+     */
+    public function addFromAttributes(object $listenerInstance): void
+    {
+        $ref = new \ReflectionClass($listenerInstance);
+
+        // Class-level #[Listener]
+        foreach ($ref->getAttributes(Listener::class) as $attr) {
+            $meta = $attr->newInstance();
+            $conditionMethod = null;
+
+            // Check for #[ListenWhen] on the class
+            foreach ($ref->getAttributes(ListenWhen::class) as $whenAttr) {
+                $conditionMethod = $whenAttr->newInstance()->method;
+            }
+
+            $this->add(
+                $meta->event,
+                $listenerInstance,
+                $meta->priority,
+                $meta->once,
+                $conditionMethod,
+            );
         }
-        if ($this->map[$event] === []) {
-            unset($this->map[$event]);
+
+        // Method-level #[Listener]
+        foreach ($ref->getMethods(\ReflectionMethod::IS_PUBLIC) as $method) {
+            foreach ($method->getAttributes(Listener::class) as $attr) {
+                $meta = $attr->newInstance();
+                $conditionMethod = null;
+
+                foreach ($method->getAttributes(ListenWhen::class) as $whenAttr) {
+                    $conditionMethod = $whenAttr->newInstance()->method;
+                }
+
+                $this->add(
+                    $meta->event,
+                    [$listenerInstance, $method->getName()],
+                    $meta->priority,
+                    $meta->once,
+                    $conditionMethod,
+                );
+            }
+
+            // #[BeforeEvent] interceptors
+            foreach ($method->getAttributes(\MonkeysLegion\Events\Attribute\BeforeEvent::class) as $attr) {
+                $meta = $attr->newInstance();
+                $this->addBefore($meta->event, [$listenerInstance, $method->getName()], $meta->priority);
+            }
+
+            // #[AfterEvent] interceptors
+            foreach ($method->getAttributes(\MonkeysLegion\Events\Attribute\AfterEvent::class) as $attr) {
+                $meta = $attr->newInstance();
+                $this->addAfter($meta->event, [$listenerInstance, $method->getName()], $meta->priority);
+            }
         }
     }
 
+    // ── Remove / Clear ────────────────────────────────────────
+
+    /**
+     * Remove a listener by ID.
+     */
+    public function remove(int $listenerId): void
+    {
+        if (!isset($this->idMap[$listenerId])) {
+            return;
+        }
+
+        [$eventClass, $index] = $this->idMap[$listenerId];
+        unset($this->idMap[$listenerId]);
+
+        if (isset($this->listeners[$eventClass][$index])) {
+            unset($this->listeners[$eventClass][$index]);
+            $this->listeners[$eventClass] = array_values($this->listeners[$eventClass]);
+        }
+
+        if ($this->listeners[$eventClass] === []) {
+            unset($this->listeners[$eventClass]);
+        }
+    }
+
+    /**
+     * Remove all listeners for a specific event class.
+     */
+    public function removeAllForEvent(string $eventClass): void
+    {
+        unset($this->listeners[$eventClass]);
+
+        // Clean idMap entries for this event
+        foreach ($this->idMap as $id => [$event, $index]) {
+            if ($event === $eventClass) {
+                unset($this->idMap[$id]);
+            }
+        }
+    }
+
+    /**
+     * Clear all listeners, wildcards, and interceptors.
+     */
     public function clear(): void
     {
-        $this->map   = [];
-        $this->index = [];
+        $this->listeners        = [];
+        $this->wildcards         = [];
+        $this->beforeInterceptors = [];
+        $this->afterInterceptors  = [];
+        $this->idMap             = [];
     }
 
-    /* ------------------------------------------------------------------ */
-    /*  PSR-14                                                             */
-    /* ------------------------------------------------------------------ */
+    // ── PSR-14 ────────────────────────────────────────────────
 
+    /**
+     * {@inheritDoc}
+     *
+     * Returns listeners sorted by priority (higher first, FIFO for equal).
+     * Includes parent class/interface listeners and wildcard matches.
+     */
     public function getListenersForEvent(object $event): iterable
     {
         $type = $event::class;
+        $descriptors = [];
 
-        // gather listeners for exact class + parents / interfaces
-        $buckets = [];
-
-        foreach ($this->map as $fqcn => $prioMap) {
-            if ($fqcn === $type || is_a($type, $fqcn, true)) {
-                foreach ($prioMap as $prio => $listeners) {
-                    $buckets[$prio] ??= [];
-                    $buckets[$prio]  = array_merge($buckets[$prio], $listeners);
+        // Exact match + parent/interface match
+        foreach ($this->listeners as $eventClass => $list) {
+            if ($eventClass === $type || is_a($type, $eventClass, true)) {
+                foreach ($list as $descriptor) {
+                    $descriptors[] = $descriptor;
                 }
             }
         }
 
-        if ($buckets === []) {
-            return [];                // early exit – nothing registered
-        }
-
-        // krsort = higher numeric priority first (10 before 0 before -10…)
-        krsort($buckets);
-        foreach ($buckets as $queue) {
-            // preserve FIFO inside same-priority bucket
-            foreach ($queue as $cb) {
-                yield $cb;
+        // Wildcard matches
+        foreach ($this->wildcards as $pattern => $list) {
+            if ($this->matchesPattern($pattern, $type)) {
+                foreach ($list as $descriptor) {
+                    $descriptors[] = $descriptor;
+                }
             }
         }
+
+        // Sort by priority descending (higher first), stable order
+        usort($descriptors, static fn(ListenerDescriptor $a, ListenerDescriptor $b): int =>
+            $b->priority <=> $a->priority,
+        );
+
+        // Yield callables, handling circuit breaker and conditions
+        foreach ($descriptors as $descriptor) {
+            // Circuit breaker check
+            if ($descriptor->isCircuitOpen) {
+                if ($descriptor->shouldAttemptReset()) {
+                    // Half-open: allow one attempt
+                } else {
+                    continue;
+                }
+            }
+
+            yield $descriptor;
+        }
+    }
+
+    /**
+     * Get before-event interceptors for an event class.
+     *
+     * @return list<ListenerDescriptor>
+     */
+    public function getBeforeInterceptors(object $event): array
+    {
+        return $this->getInterceptorsForEvent($event, $this->beforeInterceptors);
+    }
+
+    /**
+     * Get after-event interceptors for an event class.
+     *
+     * @return list<ListenerDescriptor>
+     */
+    public function getAfterInterceptors(object $event): array
+    {
+        return $this->getInterceptorsForEvent($event, $this->afterInterceptors);
+    }
+
+    /**
+     * Check if any listeners are registered for an event class.
+     */
+    public function hasListenersFor(string $eventClass): bool
+    {
+        if (isset($this->listeners[$eventClass]) && $this->listeners[$eventClass] !== []) {
+            return true;
+        }
+
+        // Check parent/interface matches
+        foreach ($this->listeners as $registered => $list) {
+            if ($list !== [] && is_a($eventClass, $registered, true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // ── Private ───────────────────────────────────────────────
+
+    /**
+     * Match an event class against a wildcard pattern.
+     */
+    private function matchesPattern(string $pattern, string $eventClass): bool
+    {
+        // Convert wildcards to regex: User* → User.*
+        $regex = '/^' . str_replace(['\\*', '*'], '.*', preg_quote($pattern, '/')) . '$/';
+
+        return (bool) preg_match($regex, $eventClass);
+    }
+
+    /**
+     * Get sorted interceptors for an event from a given map.
+     *
+     * @param array<string, list<ListenerDescriptor>> $interceptorMap
+     * @return list<ListenerDescriptor>
+     */
+    private function getInterceptorsForEvent(object $event, array $interceptorMap): array
+    {
+        $type   = $event::class;
+        $result = [];
+
+        foreach ($interceptorMap as $eventClass => $list) {
+            if ($eventClass === $type || is_a($type, $eventClass, true)) {
+                foreach ($list as $descriptor) {
+                    $result[] = $descriptor;
+                }
+            }
+        }
+
+        usort($result, static fn(ListenerDescriptor $a, ListenerDescriptor $b): int =>
+            $b->priority <=> $a->priority,
+        );
+
+        return $result;
     }
 }
