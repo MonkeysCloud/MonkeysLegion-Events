@@ -226,11 +226,12 @@ final class EventsV2Test extends TestCase
 
     public function test_event_creation(): void
     {
+        /** @var Event $event */
         $event = new GenericEvent();
 
         $this->assertInstanceOf(StoppableEventInterface::class, $event);
         $this->assertFalse($event->isPropagationStopped());
-        $this->assertFalse($event->isPropagationStopped);
+        $this->assertFalse($event->isPropagationStopped);  // property hook
         $this->assertNotEmpty($event->correlationId);
         $this->assertInstanceOf(\DateTimeImmutable::class, $event->timestamp);
     }
