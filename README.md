@@ -63,6 +63,31 @@ $dispatcher = new EventDispatcher($provider);
 $dispatcher->dispatch(new UserCreated('jorge@monkeyscloud.com'));
 ```
 
+## Build-Time Listener Map
+
+Compile listener registrations into a PHP array at build time, then use it to construct the provider at boot. The artifact contains only data: event types, service IDs, method names, and ordered registration indexes. Listener instances are resolved at boot, once per service ID.
+
+```php
+use MonkeysLegion\Events\EventDispatcher;
+use MonkeysLegion\Events\ListenerMapCompiler;
+use MonkeysLegion\Events\ListenerProvider;
+
+// Build: supply the concrete event classes and declarations in registration order.
+$map = (new ListenerMapCompiler())->compile([UserCreated::class], [
+    ['event' => UserCreated::class, 'service' => SendWelcomeEmail::class, 'priority' => 10],
+    ['event' => '*UserCreated', 'service' => AuditLog::class, 'method' => 'record', 'wildcard' => true],
+]);
+file_put_contents($buildPath, '<?php return ' . var_export($map, true) . ';');
+
+// Boot: load a trusted artifact and supply your application's service resolver.
+$provider = ListenerProvider::fromCompiledMap(require $buildPath, $container->get(...));
+$dispatcher = new EventDispatcher($provider);
+```
+
+`method` defaults to `__invoke`, and `phase` defaults to `on` (regular listener). Use `before` or `after` for provider interceptors. Regular non-wildcard registrations also accept `once` and `conditionMethod`. The compiler expands exact, parent, interface, and wildcard matches and orders each phase by descending priority, with registration order breaking ties. Unlisted event classes resolve lazily from the same registrations. One-shot removal, guards, stopped propagation, and circuit-breaker state still apply at runtime.
+
+Use build-time declarations rather than adding registrations at runtime to a shared, compiled provider. The existing mutable API remains supported for compatibility and dynamic providers. Adding a registration discards the precomputed ordering and falls back to runtime resolution; removals, including successful one-shot invocations, do not require re-sorting. Rebuild the artifact when registrations or event hierarchies change. The application or CLI owns declaration discovery and atomic artifact publication; the Events package does not install an `ml optimize` hook.
+
 ## Attribute-Based Listeners
 
 ```php
