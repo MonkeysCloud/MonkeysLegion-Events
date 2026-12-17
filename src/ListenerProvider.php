@@ -72,12 +72,57 @@ final class ListenerProvider implements ListenerProviderInterface
     private array $eventIds = [];
 
     /**
-     * Resolved listener cache per event class.
-     * Invalidated on any mutation.
+     * Lazily resolved phases, from compiled indexes when available.
      *
-     * @var array<string, list<ListenerDescriptor>>
+     * @var array<string, array<string, list<ListenerDescriptor>>>
      */
     private array $resolvedCache = [];
+
+    /** @var array<string, array{before: list<int>, on: list<int>, after: list<int>}> */
+    private array $compiled = [];
+
+    /** @var array<int, ListenerDescriptor> Active compiled descriptors keyed by registration sequence. */
+    private array $compiledDescriptors = [];
+
+    /**
+     * Bind a trusted artifact from ListenerMapCompiler to runtime service instances.
+     * The resolver is called once per distinct service ID when the provider is built.
+     *
+     * @param array $map Artifact returned by ListenerMapCompiler::compile().
+     * @param callable(string): object $resolveService
+     */
+    public static function fromCompiledMap(array $map, callable $resolveService): self
+    {
+        if (($map['version'] ?? null) !== ListenerMapCompiler::VERSION) {
+            throw new \InvalidArgumentException('Unsupported compiled listener map version. Rebuild the map.');
+        }
+
+        $provider = new self();
+        $services = [];
+        foreach ($map['registrations'] as $registration) {
+            $service = $registration['service'];
+            $instance = $services[$service] ??= $resolveService($service);
+            $method = $registration['method'];
+            $listener = [$instance, $method];
+            if (!is_object($instance) || !is_callable($listener)) {
+                throw new \InvalidArgumentException("Listener service {$service} does not provide callable method {$method}.");
+            }
+
+            $event = $registration['event'];
+            $priority = $registration['priority'];
+            $descriptor = match ($registration['phase']) {
+                'before' => $provider->registerUnmanaged($provider->beforeInterceptors, $event, $listener, $priority),
+                'after' => $provider->registerUnmanaged($provider->afterInterceptors, $event, $listener, $priority),
+                'on' => $registration['wildcard']
+                    ? $provider->registerUnmanaged($provider->wildcards, $event, $listener, $priority)
+                    : $provider->registerListener($event, $listener, $priority, $registration['once'], $registration['conditionMethod']),
+            };
+            $provider->compiledDescriptors[$descriptor->sequence] = $descriptor;
+        }
+        $provider->compiled = $map['events'];
+
+        return $provider;
+    }
 
     /**
      * Total registered listeners via property hook.
@@ -97,6 +142,9 @@ final class ListenerProvider implements ListenerProviderInterface
     /**
      * Register a listener for an event class.
      *
+     * For shared compiled providers, prefer build-time declarations: adding a
+     * listener at runtime discards the precomputed map.
+     *
      * @return int Unique listener ID for removal.
      */
     public function add(
@@ -106,6 +154,18 @@ final class ListenerProvider implements ListenerProviderInterface
         bool $once = false,
         ?string $conditionMethod = null,
     ): int {
+        $this->invalidateRegistrationMap();
+
+        return $this->registerListener($eventClass, $listener, $priority, $once, $conditionMethod)->id;
+    }
+
+    private function registerListener(
+        string $eventClass,
+        callable $listener,
+        int $priority,
+        bool $once,
+        ?string $conditionMethod,
+    ): ListenerDescriptor {
         $id         = $this->nextId++;
         $seq        = $this->nextSequence++;
         $descriptor = new ListenerDescriptor(
@@ -121,9 +181,8 @@ final class ListenerProvider implements ListenerProviderInterface
         $this->listeners[$eventClass][] = $descriptor;
         $this->idMap[$id]               = [$eventClass, count($this->listeners[$eventClass]) - 1];
         $this->eventIds[$eventClass][]  = $id;
-        $this->resolvedCache            = []; // Invalidate cache
 
-        return $id;
+        return $descriptor;
     }
 
     /**
@@ -141,11 +200,8 @@ final class ListenerProvider implements ListenerProviderInterface
      */
     public function addWildcard(string $pattern, callable $listener, int $priority = 0): void
     {
-        $this->wildcards[$pattern][] = new ListenerDescriptor(
-            listener:   $listener,
-            eventClass: $pattern,
-            priority:   $priority,
-        );
+        $this->invalidateRegistrationMap();
+        $this->registerUnmanaged($this->wildcards, $pattern, $listener, $priority);
     }
 
     /**
@@ -153,11 +209,8 @@ final class ListenerProvider implements ListenerProviderInterface
      */
     public function addBefore(string $eventClass, callable $listener, int $priority = 0): void
     {
-        $this->beforeInterceptors[$eventClass][] = new ListenerDescriptor(
-            listener:   $listener,
-            eventClass: $eventClass,
-            priority:   $priority,
-        );
+        $this->invalidateRegistrationMap();
+        $this->registerUnmanaged($this->beforeInterceptors, $eventClass, $listener, $priority);
     }
 
     /**
@@ -165,11 +218,8 @@ final class ListenerProvider implements ListenerProviderInterface
      */
     public function addAfter(string $eventClass, callable $listener, int $priority = 0): void
     {
-        $this->afterInterceptors[$eventClass][] = new ListenerDescriptor(
-            listener:   $listener,
-            eventClass: $eventClass,
-            priority:   $priority,
-        );
+        $this->invalidateRegistrationMap();
+        $this->registerUnmanaged($this->afterInterceptors, $eventClass, $listener, $priority);
     }
 
     /**
@@ -271,6 +321,7 @@ final class ListenerProvider implements ListenerProviderInterface
         unset($this->idMap[$listenerId]);
 
         if (isset($this->listeners[$eventClass][$index])) {
+            unset($this->compiledDescriptors[$this->listeners[$eventClass][$index]->sequence]);
             unset($this->listeners[$eventClass][$index]);
             $this->listeners[$eventClass] = array_values($this->listeners[$eventClass]);
 
@@ -309,6 +360,9 @@ final class ListenerProvider implements ListenerProviderInterface
      */
     public function removeAllForEvent(string $eventClass): void
     {
+        foreach ($this->listeners[$eventClass] ?? [] as $descriptor) {
+            unset($this->compiledDescriptors[$descriptor->sequence]);
+        }
         unset($this->listeners[$eventClass]);
 
         // Clean idMap entries for this event using the reverse index (O(m) not O(n))
@@ -317,6 +371,7 @@ final class ListenerProvider implements ListenerProviderInterface
         }
 
         unset($this->eventIds[$eventClass]);
+        $this->resolvedCache = [];
     }
 
     /**
@@ -330,7 +385,7 @@ final class ListenerProvider implements ListenerProviderInterface
         $this->afterInterceptors  = [];
         $this->idMap              = [];
         $this->eventIds           = [];
-        $this->resolvedCache      = [];
+        $this->invalidateRegistrationMap();
     }
 
     // ── PSR-14 ────────────────────────────────────────────────
@@ -343,47 +398,9 @@ final class ListenerProvider implements ListenerProviderInterface
      */
     public function getListenersForEvent(object $event): iterable
     {
-        $type = $event::class;
-
-        // Use cache if available (O(1) after first resolution)
-        if (!isset($this->resolvedCache[$type])) {
-            $descriptors = [];
-
-            // Exact match + parent/interface match
-            foreach ($this->listeners as $eventClass => $list) {
-                if ($eventClass === $type || is_a($type, $eventClass, true)) {
-                    foreach ($list as $descriptor) {
-                        $descriptors[] = $descriptor;
-                    }
-                }
-            }
-
-            // Wildcard matches
-            foreach ($this->wildcards as $pattern => $list) {
-                if ($this->matchesPattern($pattern, $type)) {
-                    foreach ($list as $descriptor) {
-                        $descriptors[] = $descriptor;
-                    }
-                }
-            }
-
-            // Stable sort: priority descending, then FIFO (sequence ascending) as tie-breaker
-            usort($descriptors, static fn(ListenerDescriptor $a, ListenerDescriptor $b): int =>
-                ($b->priority <=> $a->priority) ?: ($a->sequence <=> $b->sequence),
-            );
-
-            $this->resolvedCache[$type] = $descriptors;
-        }
-
-        // Yield descriptors, skipping circuit-broken ones
-        foreach ($this->resolvedCache[$type] as $descriptor) {
-            // Circuit breaker check
-            if ($descriptor->isCircuitOpen) {
-                if ($descriptor->shouldAttemptReset()) {
-                    // Half-open: allow one attempt
-                } else {
-                    continue;
-                }
+        foreach ($this->resolvePhase($event::class, EventType::On) as $descriptor) {
+            if ($descriptor->isCircuitOpen && !$descriptor->shouldAttemptReset()) {
+                continue;
             }
 
             yield $descriptor;
@@ -397,7 +414,7 @@ final class ListenerProvider implements ListenerProviderInterface
      */
     public function getBeforeInterceptors(object $event): array
     {
-        return $this->getInterceptorsForEvent($event, $this->beforeInterceptors);
+        return $this->resolvePhase($event::class, EventType::Before);
     }
 
     /**
@@ -407,7 +424,7 @@ final class ListenerProvider implements ListenerProviderInterface
      */
     public function getAfterInterceptors(object $event): array
     {
-        return $this->getInterceptorsForEvent($event, $this->afterInterceptors);
+        return $this->resolvePhase($event::class, EventType::After);
     }
 
     /**
@@ -431,40 +448,68 @@ final class ListenerProvider implements ListenerProviderInterface
 
     // ── Private ───────────────────────────────────────────────
 
-    /**
-     * Match an event class against a wildcard pattern.
-     */
-    private function matchesPattern(string $pattern, string $eventClass): bool
+    /** @param array<string, list<ListenerDescriptor>> $target */
+    private function registerUnmanaged(array &$target, string $eventClass, callable $listener, int $priority): ListenerDescriptor
     {
-        // Convert wildcards to regex: User* → User.*
-        $regex = '/^' . str_replace(['\\*', '*'], '.*', preg_quote($pattern, '/')) . '$/';
+        $descriptor = new ListenerDescriptor(
+            listener:   $listener,
+            eventClass: $eventClass,
+            priority:   $priority,
+            sequence:   $this->nextSequence++,
+        );
+        $target[$eventClass][] = $descriptor;
 
-        return (bool) preg_match($regex, $eventClass);
+        return $descriptor;
     }
 
-    /**
-     * Get sorted interceptors for an event from a given map.
-     *
-     * @param array<string, list<ListenerDescriptor>> $interceptorMap
-     * @return list<ListenerDescriptor>
-     */
-    private function getInterceptorsForEvent(object $event, array $interceptorMap): array
+    private function invalidateRegistrationMap(): void
     {
-        $type   = $event::class;
-        $result = [];
+        $this->compiled = [];
+        $this->compiledDescriptors = [];
+        $this->resolvedCache = [];
+    }
 
-        foreach ($interceptorMap as $eventClass => $list) {
-            if ($eventClass === $type || is_a($type, $eventClass, true)) {
-                foreach ($list as $descriptor) {
-                    $result[] = $descriptor;
+    /** @return list<ListenerDescriptor> */
+    private function resolvePhase(string $type, EventType $phase): array
+    {
+        $key = $phase->value;
+        if (isset($this->resolvedCache[$type][$key])) {
+            return $this->resolvedCache[$type][$key];
+        }
+        if (isset($this->compiled[$type][$key])) {
+            $result = [];
+            foreach ($this->compiled[$type][$key] as $sequence) {
+                // A one-shot or explicitly removed listener is no longer in the active map.
+                if (isset($this->compiledDescriptors[$sequence])) {
+                    $result[] = $this->compiledDescriptors[$sequence];
+                }
+            }
+
+            return $this->resolvedCache[$type][$key] = $result;
+        }
+
+        $registrations = match ($phase) {
+            EventType::Before => $this->beforeInterceptors,
+            EventType::On => $this->listeners,
+            EventType::After => $this->afterInterceptors,
+        };
+        $result = [];
+        foreach ($registrations as $eventClass => $list) {
+            if (ListenerMapCompiler::matches($type, $eventClass, false)) {
+                array_push($result, ...$list);
+            }
+        }
+        if ($phase === EventType::On) {
+            foreach ($this->wildcards as $pattern => $list) {
+                if (ListenerMapCompiler::matches($type, $pattern, true)) {
+                    array_push($result, ...$list);
                 }
             }
         }
-
         usort($result, static fn(ListenerDescriptor $a, ListenerDescriptor $b): int =>
-            $b->priority <=> $a->priority,
+            ($b->priority <=> $a->priority) ?: ($a->sequence <=> $b->sequence),
         );
 
-        return $result;
+        return $this->resolvedCache[$type][$key] = $result;
     }
 }
