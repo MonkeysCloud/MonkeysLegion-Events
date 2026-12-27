@@ -27,6 +27,7 @@ composer require monkeyscloud/monkeyslegion-events:^2.0
 | **Conditional Listeners** | **NOVEL** — `#[ListenWhen]` with guard method |
 | **Circuit Breaker** | **NOVEL** — Auto-disable failing listeners after N failures |
 | **Event Store/Replay** | **NOVEL** — Record & replay events for testing/debugging |
+| **Read-model projections** | Apply events synchronously to an application-owned read model without dispatching |
 | **Dispatch Metrics** | **NOVEL** — Per-event timing and count tracking |
 | **Correlation IDs** | **NOVEL** — Hex-based event tracing across request scope |
 | **Safe Mode** | Catch listener exceptions instead of crashing |
@@ -238,6 +239,49 @@ echo $store->size; // 2
 // Replay all events through another dispatcher
 $store->replay($anotherDispatcher);
 ```
+
+## Read-model projections
+
+Use a `Projector` per read model. Register one callable per concrete event class using its declared `::class` name. The callable receives the original event object and updates the read model; its return value is ignored. Plain PHP objects work just like subclasses of `Event`.
+
+```php
+use MonkeysLegion\Events\Projection\Projector;
+use MonkeysLegion\Events\Store\EventStore;
+
+final readonly class StockReceived
+{
+    public function __construct(public string $sku, public int $quantity) {}
+}
+
+final readonly class StockShipped
+{
+    public function __construct(public string $sku, public int $quantity) {}
+}
+
+$stockBySku = [];
+$inventory = new Projector([
+    StockReceived::class => static function (StockReceived $event) use (&$stockBySku): void {
+        $stockBySku[$event->sku] = ($stockBySku[$event->sku] ?? 0) + $event->quantity;
+    },
+    StockShipped::class => static function (StockShipped $event) use (&$stockBySku): void {
+        $stockBySku[$event->sku] = ($stockBySku[$event->sku] ?? 0) - $event->quantity;
+    },
+]);
+
+// Live update: explicitly apply an event at the application's chosen transaction boundary.
+$inventory->apply(new StockReceived('ABC', 10));
+
+// Rebuild: start with an empty target and apply the full history in source order.
+$history = new EventStore(); // In-memory example history, not a durable log.
+$history->record(new StockReceived('ABC', 10));
+$history->record(new StockShipped('ABC', 3));
+$stockBySku = [];
+$inventory->applyAll($history->all()); // ['ABC' => 7] in $stockBySku
+```
+
+`apply()` ignores unmapped events; it does not match parents, interfaces, or wildcards. `applyAll()` accepts arrays or generators, processes values in iteration order, and neither sorts nor deduplicates. Both methods call handlers directly: they do not dispatch events, check stopped propagation, or consult listener guards. Keep projection handlers limited to read-model writes so that rebuilds don't repeat unrelated side effects.
+
+**Transactions and checkpoints are application responsibilities.** A handler or source failure propagates immediately; completed writes are not rolled back by the helper. For a durable consumer, read from an ordered source with stable positions. Call `apply()` for each event (or `applyAll()` for a batch), and advance the durable checkpoint only on success, including for intentionally skipped events. When possible, commit the read-model writes and checkpoint in the same transaction; if they cannot be committed atomically, commit the writes first and make updates idempotent or deduplicate using a stable source event ID so retries are safe. The package's in-memory `EventStore` is useful for tests and demos, not a durable log; its array keys and event correlation IDs are not durable checkpoints. The helper does not manage storage, transactions, checkpoints, retries, or read-model resets.
 
 ## Dispatch Result & Metrics
 
